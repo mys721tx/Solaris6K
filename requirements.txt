@@ -8,4 +8,4 @@ pydantic==2.14.4
 scipy==1.18.1
 scipy-stubs==1.18.1.1
 skyfield==1.55
-tables==3.11.1
+tables==3.12.0
