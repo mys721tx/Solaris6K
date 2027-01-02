@@ -15,3 +15,18 @@ dependencies = [
     "skyfield==1.55",
     "tables==3.12.0",
 ]
+
+# Black formats. Ruff only lints.
+[tool.black]
+
+[tool.ruff]
+# pre-commit passes files by name. force-exclude keeps them under the
+# exclude settings.
+force-exclude = true
+# The scripts import constants.py from their own directory.
+src = ["ab_initio"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# Black decides line length.
+ignore = ["E501"]
