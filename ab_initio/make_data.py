@@ -1,5 +1,7 @@
 import multiprocessing as mp
 from pathlib import Path
+
+import astropy.units as u
 import numpy as np
 import pandas as pd
 from astropy.coordinates import (
@@ -9,7 +11,6 @@ from astropy.coordinates import (
     solar_system_ephemeris,
 )
 from astropy.time import Time, TimeDelta
-import astropy.units as u
 from astropy.utils import iers
 
 from constants import (

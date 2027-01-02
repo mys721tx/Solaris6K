@@ -1,8 +1,8 @@
 import multiprocessing as mp
 from pathlib import Path
 
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 from astropy.timeseries import LombScargle
 from scipy.signal import find_peaks
