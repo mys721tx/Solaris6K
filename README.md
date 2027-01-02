@@ -5,6 +5,18 @@
 **Solaris6K** is a set of script to derive the orbital parameters of major
 bodies from simulated observation data.
 
+The simulated observations are idealized. Every sample above the geometric
+horizon is kept. This includes daytime samples. Atmospheric refraction is
+ignored.
+
+## Tests
+
+The unit tests run offline. Run them from the repository root:
+
+```
+uv run pytest
+```
+
 ## Commits
 
 `.pre-commit-config.yaml` checks line endings, final newlines, links, and

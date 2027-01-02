@@ -16,6 +16,14 @@ dependencies = [
     "tables==3.12.0",
 ]
 
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The scripts import each other from their own directory.
+pythonpath = ["ab_initio"]
+
 # Black formats. Ruff only lints.
 [tool.black]
 
@@ -24,7 +32,7 @@ dependencies = [
 # exclude settings.
 force-exclude = true
 # The scripts import constants.py from their own directory.
-src = ["ab_initio"]
+src = ["ab_initio", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

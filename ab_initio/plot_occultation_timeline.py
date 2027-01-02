@@ -9,31 +9,26 @@ DEFAULT_INPUT_TSV = Path("moon_occultation_events.tsv")
 DEFAULT_OUTPUT_PNG = Path("moon_occultation_timeline.png")
 
 
-def plot_occultation_timeline(events_df, output_plot_path):
-    if events_df.empty:
-        return False
+CONTACT_COLUMNS = [
+    "external_ingress",
+    "external_egress",
+    "internal_ingress",
+    "internal_egress",
+]
 
+
+def parse_intervals(events_df):
+    """Parse the contact dates. Only events with both external contacts are kept."""
     timeline_df = events_df.copy()
-    timeline_df["external_ingress_dt"] = pd.to_datetime(
-        timeline_df["external_ingress"],
-        errors="coerce",
-    )
-    timeline_df["external_egress_dt"] = pd.to_datetime(
-        timeline_df["external_egress"],
-        errors="coerce",
-    )
-    timeline_df["internal_ingress_dt"] = pd.to_datetime(
-        timeline_df["internal_ingress"],
-        errors="coerce",
-    )
-    timeline_df["internal_egress_dt"] = pd.to_datetime(
-        timeline_df["internal_egress"],
-        errors="coerce",
-    )
+    for column in CONTACT_COLUMNS:
+        timeline_df[f"{column}_dt"] = pd.to_datetime(
+            timeline_df[column], errors="coerce"
+        )
+    return timeline_df.dropna(subset=["external_ingress_dt", "external_egress_dt"])
 
-    timeline_df = timeline_df.dropna(
-        subset=["external_ingress_dt", "external_egress_dt"]
-    )
+
+def plot_occultation_timeline(events_df, output_plot_path):
+    timeline_df = parse_intervals(events_df)
     if timeline_df.empty:
         return False
 

@@ -1,54 +1,37 @@
-import multiprocessing as mp
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import astropy.units as u
 import numpy as np
 import pandas as pd
-from astropy.coordinates import (
-    EarthLocation,
-    get_body,
-    solar_system_ephemeris,
-)
-from astropy.time import Time, TimeDelta
-from astropy.utils import iers
 
-from constants import (
-    CELESTIAL_BODIES,
-    START_TIME_TT,
-    TRAJECTORY_TABLES_DIRNAME,
-    WORKER_COUNT,
-)
+from constants import CELESTIAL_BODIES, START_TIME_TT
+from jobs import run_body_jobs
+from observatory import add_pointing_noise, apparent_position
+from trajectories import load_trajectory
 
-input_dir = Path(TRAJECTORY_TABLES_DIRNAME)
 output_tsv_path = Path("moon_occultation_events.tsv")
 SIMULATION_START = datetime.strptime(START_TIME_TT, "%Y-%m-%d %H:%M:%S")
 
 # Adaptive refinement settings.
 COARSE_TRIGGER_MOON_RADII = 2.0
-COARSE_GAP_FACTOR = 1.5
 REFINEMENT_PADDING_MINUTES = 60.0
 REFINEMENT_STEP_MINUTES = 1.0
-REFINEMENT_NOISE_STD_DEG = 2.0 / 60.0
-
-iers.conf.iers_degraded_accuracy = "ignore"
-solar_system_ephemeris.set("de440")
-
-OBSERVATORY = EarthLocation(lat=0 * u.deg, lon=0 * u.deg, height=0 * u.m)
-START_TIME_ASTROPY = Time(START_TIME_TT, scale="tt")
-
-BODY_METADATA = {
-    body: {
-        "x_limit": x_limit,
-        "orbital_period": orbital_period,
-        "apparent_radius_deg": apparent_radius_deg,
-    }
-    for body, x_limit, orbital_period, apparent_radius_deg in CELESTIAL_BODIES
-}
 
 HOUR_IN_DAYS = 1.0 / 24.0
 MINUTE_IN_DAYS = 1.0 / 1440.0
 MERGE_EPSILON_DAYS = 1.0 / 86400.0
+
+OUTPUT_COLUMNS = [
+    "body",
+    "event_index",
+    "external_ingress",
+    "internal_ingress",
+    "internal_egress",
+    "external_egress",
+    "external_occultation_time",
+    "internal_occultation_time",
+    "ingress_egress_center_angle_deg",
+]
 
 
 def merge_time_windows(windows, gap_days):
@@ -142,23 +125,6 @@ def extract_contact_times(
     )
 
 
-def load_trajectory(body):
-    trajectory_hdf_path = input_dir / f"{body}_trajectory.h5"
-    if not trajectory_hdf_path.exists():
-        raise FileNotFoundError(f"Missing input HDF5 for {body}: {trajectory_hdf_path}")
-
-    trajectory_data = pd.read_hdf(trajectory_hdf_path, key="trajectory")
-    if trajectory_data.empty:
-        raise ValueError(f"Input HDF5 for {body} is empty: {trajectory_hdf_path}")
-
-    required_columns = {"time_point", "ra_filtered", "dec_filtered"}
-    missing = required_columns.difference(trajectory_data.columns)
-    if missing:
-        raise ValueError(f"Input HDF5 for {body} is missing columns: {sorted(missing)}")
-
-    return trajectory_data[["time_point", "ra_filtered", "dec_filtered"]].copy()
-
-
 def angular_separation_deg(ra1_deg, dec1_deg, ra2_deg, dec2_deg):
     ra1_rad = np.radians(ra1_deg)
     dec1_rad = np.radians(dec1_deg)
@@ -177,6 +143,9 @@ def wrapped_delta_ra_deg(ra_a_deg, ra_b_deg):
 
 
 def vector_angle_deg(vector_a, vector_b):
+    if vector_a is None or vector_b is None:
+        return None
+
     norm_a = np.linalg.norm(vector_a)
     norm_b = np.linalg.norm(vector_b)
     if norm_a == 0.0 or norm_b == 0.0:
@@ -213,6 +182,10 @@ def center_to_body_vector(snapshot):
 
 
 def day_offset_to_date_string(day_offset):
+    """Return the date. A missing contact gives an empty string."""
+    if day_offset is None:
+        return ""
+
     total_seconds = int(np.round(float(day_offset) * 86400.0))
     timestamp = SIMULATION_START + timedelta(seconds=total_seconds)
     return timestamp.strftime("%Y-%m-%d %H:%M:%S")
@@ -231,278 +204,137 @@ def format_occultation_duration(start_day_offset, end_day_offset):
     return str(duration_seconds)
 
 
-def process_body(
-    body,
-    body_apparent_radius_deg,
-    moon_data,
-    moon_apparent_radius_deg,
-):
-    rng = np.random.default_rng(42 + sum(ord(char) for char in body))
-
-    body_data = load_trajectory(body)
+def find_coarse_windows(body_data, moon_data, threshold_deg):
+    """Return the time windows in which the body is close to the moon."""
     coarse_data = body_data.merge(
         moon_data,
         on="time_point",
         how="inner",
         suffixes=("_body", "_moon"),
     )
-    if coarse_data.empty:
-        return []
-
-    coarse_separation_deg = angular_separation_deg(
+    separation_deg = angular_separation_deg(
         coarse_data["ra_filtered_body"].to_numpy(),
         coarse_data["dec_filtered_body"].to_numpy(),
         coarse_data["ra_filtered_moon"].to_numpy(),
         coarse_data["dec_filtered_moon"].to_numpy(),
     )
+    close_days = coarse_data["time_point"].to_numpy()[separation_deg <= threshold_deg]
+    point_windows = [(float(day), float(day)) for day in close_days]
+    return merge_time_windows(point_windows, gap_days=HOUR_IN_DAYS)
 
-    coarse_threshold_deg = COARSE_TRIGGER_MOON_RADII * moon_apparent_radius_deg
-    coarse_hits = np.asarray(
-        coarse_data.loc[
-            coarse_separation_deg <= coarse_threshold_deg,
-            "time_point",
-        ],
-        dtype=float,
+
+def refinement_days(window):
+    """Return the fine time grid of a padded window."""
+    start, end = extend_window(window, REFINEMENT_PADDING_MINUTES)
+    step = REFINEMENT_STEP_MINUTES * MINUTE_IN_DAYS
+    return np.arange(start, end + step / 2.0, step)
+
+
+def observe_contact_points(body, days, rng):
+    """Return noisy positions of the moon and the body."""
+    points = {}
+    for label, name in (("moon", "moon"), ("body", body)):
+        coords = apparent_position(name, days)
+        ra, dec = add_pointing_noise(coords.ra.deg, coords.dec.deg, rng)
+        points[f"{label}_ra_noisy"] = ra
+        points[f"{label}_dec_noisy"] = dec
+
+    return pd.DataFrame(points)
+
+
+def build_event(days, contact_points, moon_radius_deg, body_radius_deg):
+    """Return the event columns. Disks that stay apart give None."""
+    outer_threshold_deg = moon_radius_deg + body_radius_deg
+    inner_threshold_deg = abs(moon_radius_deg - body_radius_deg)
+
+    separation_deg = angular_separation_deg(
+        contact_points["body_ra_noisy"].to_numpy(),
+        contact_points["body_dec_noisy"].to_numpy(),
+        contact_points["moon_ra_noisy"].to_numpy(),
+        contact_points["moon_dec_noisy"].to_numpy(),
     )
-    if coarse_hits.size == 0:
-        return []
+    if np.min(separation_deg) > outer_threshold_deg:
+        return None
 
-    point_windows = [(float(day), float(day)) for day in np.sort(coarse_hits)]
-    merged_windows = merge_time_windows(point_windows, gap_days=HOUR_IN_DAYS)
+    (
+        external_ingress,
+        internal_ingress,
+        internal_egress,
+        external_egress,
+    ) = extract_contact_times(
+        days,
+        separation_deg,
+        outer_threshold_deg,
+        inner_threshold_deg,
+    )
 
-    body_radius_deg = body_apparent_radius_deg
-    outer_threshold_deg = moon_apparent_radius_deg + body_radius_deg
-    inner_threshold_deg = abs(moon_apparent_radius_deg - body_radius_deg)
-    complete_occultation_possible = moon_apparent_radius_deg > body_radius_deg
+    # Internal contacts have a meaning only if the moon can cover the body.
+    if moon_radius_deg <= body_radius_deg:
+        internal_ingress = None
+        internal_egress = None
 
-    event_rows = []
-    event_index = 0
-    fine_step_days = REFINEMENT_STEP_MINUTES * MINUTE_IN_DAYS
+    center_angle_deg = vector_angle_deg(
+        center_to_body_vector(contact_snapshot(contact_points, days, external_ingress)),
+        center_to_body_vector(contact_snapshot(contact_points, days, external_egress)),
+    )
 
-    for coarse_start, coarse_end in merged_windows:
-        fine_start, fine_end = extend_window(
-            (coarse_start, coarse_end),
-            REFINEMENT_PADDING_MINUTES,
-        )
-
-        fine_days = np.arange(
-            fine_start,
-            fine_end + fine_step_days / 2.0,
-            fine_step_days,
-        )
-        fine_times = START_TIME_ASTROPY + TimeDelta(fine_days * u.day)
-
-        moon_coords = get_body("moon", fine_times, location=OBSERVATORY)
-        body_coords = get_body(body, fine_times, location=OBSERVATORY)
-
-        moon_ra = np.asarray(moon_coords.ra.deg, dtype=float)
-        moon_dec = np.asarray(moon_coords.dec.deg, dtype=float)
-        body_ra = np.asarray(body_coords.ra.deg, dtype=float)
-        body_dec = np.asarray(body_coords.dec.deg, dtype=float)
-
-        moon_ra_noisy = moon_ra + rng.normal(
-            0.0,
-            REFINEMENT_NOISE_STD_DEG,
-            size=len(fine_days),
-        )
-        moon_dec_noisy = moon_dec + rng.normal(
-            0.0,
-            REFINEMENT_NOISE_STD_DEG,
-            size=len(fine_days),
-        )
-        body_ra_noisy = body_ra + rng.normal(
-            0.0,
-            REFINEMENT_NOISE_STD_DEG,
-            size=len(fine_days),
-        )
-        body_dec_noisy = body_dec + rng.normal(
-            0.0,
-            REFINEMENT_NOISE_STD_DEG,
-            size=len(fine_days),
-        )
-
-        contact_points = pd.DataFrame(
-            {
-                "body_ra_noisy": body_ra_noisy,
-                "body_dec_noisy": body_dec_noisy,
-                "moon_ra_noisy": moon_ra_noisy,
-                "moon_dec_noisy": moon_dec_noisy,
-            }
-        )
-
-        fine_separation_deg = angular_separation_deg(
-            body_ra_noisy,
-            body_dec_noisy,
-            moon_ra_noisy,
-            moon_dec_noisy,
-        )
-        min_separation_deg = float(np.min(fine_separation_deg))
-
-        # Skip windows without partial occultation.
-        if min_separation_deg > outer_threshold_deg:
-            continue
-
-        (
+    return {
+        "external_ingress": day_offset_to_date_string(external_ingress),
+        "internal_ingress": day_offset_to_date_string(internal_ingress),
+        "internal_egress": day_offset_to_date_string(internal_egress),
+        "external_egress": day_offset_to_date_string(external_egress),
+        "external_occultation_time": format_occultation_duration(
             external_ingress,
+            external_egress,
+        ),
+        "internal_occultation_time": format_occultation_duration(
             internal_ingress,
             internal_egress,
-            external_egress,
-        ) = extract_contact_times(
-            fine_days,
-            fine_separation_deg,
-            outer_threshold_deg,
-            inner_threshold_deg,
-        )
-
-        # If complete occultation is impossible,
-        # internal contacts are not meaningful.
-        if not complete_occultation_possible:
-            internal_ingress = None
-            internal_egress = None
-
-        external_ingress_snapshot = contact_snapshot(
-            contact_points,
-            fine_days,
-            external_ingress,
-        )
-        external_egress_snapshot = contact_snapshot(
-            contact_points,
-            fine_days,
-            external_egress,
-        )
-
-        ingress_egress_center_angle_deg = vector_angle_deg(
-            center_to_body_vector(external_ingress_snapshot),
-            center_to_body_vector(external_egress_snapshot),
-        )
-
-        event_rows.append(
-            {
-                "body": body,
-                "event_index": event_index,
-                "external_ingress": (
-                    day_offset_to_date_string(external_ingress)
-                    if external_ingress is not None
-                    else ""
-                ),
-                "internal_ingress": (
-                    day_offset_to_date_string(internal_ingress)
-                    if internal_ingress is not None
-                    else ""
-                ),
-                "internal_egress": (
-                    day_offset_to_date_string(internal_egress)
-                    if internal_egress is not None
-                    else ""
-                ),
-                "external_egress": (
-                    day_offset_to_date_string(external_egress)
-                    if external_egress is not None
-                    else ""
-                ),
-                "external_occultation_time": format_occultation_duration(
-                    external_ingress,
-                    external_egress,
-                ),
-                "internal_occultation_time": format_occultation_duration(
-                    internal_ingress,
-                    internal_egress,
-                ),
-                "ingress_egress_center_angle_deg": (
-                    ingress_egress_center_angle_deg
-                    if ingress_egress_center_angle_deg is not None
-                    else ""
-                ),
-            }
-        )
-        event_index += 1
-
-    return event_rows
+        ),
+        "ingress_egress_center_angle_deg": (
+            "" if center_angle_deg is None else center_angle_deg
+        ),
+    }
 
 
-def worker(body_queue, result_queue):
-    moon_data = load_trajectory("moon")
-    moon_apparent_radius_deg = BODY_METADATA["moon"]["apparent_radius_deg"]
+def process_body(body, body_radius_deg, moon_radius_deg):
+    rng = np.random.default_rng(42 + sum(ord(char) for char in body))
 
-    while True:
-        item = body_queue.get()
-        if item is None:
-            body_queue.task_done()
-            break
+    columns = ["time_point", "ra_filtered", "dec_filtered"]
+    windows = find_coarse_windows(
+        load_trajectory(body, columns),
+        load_trajectory("moon", columns),
+        COARSE_TRIGGER_MOON_RADII * moon_radius_deg,
+    )
 
-        body, _, _, body_apparent_radius_deg = item
-        try:
-            result = process_body(
-                body,
-                body_apparent_radius_deg,
-                moon_data,
-                moon_apparent_radius_deg,
-            )
-            result_queue.put(("ok", result))
-        except Exception as exc:
-            result_queue.put(("error", body, str(exc)))
-        finally:
-            body_queue.task_done()
+    events = []
+    for window in windows:
+        days = refinement_days(window)
+        contact_points = observe_contact_points(body, days, rng)
+        event = build_event(days, contact_points, moon_radius_deg, body_radius_deg)
+        if event is not None:
+            events.append({"body": body, "event_index": len(events), **event})
+
+    return events
+
+
+def build_event_table(rows):
+    events = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+    return events.sort_values(
+        by=["body", "external_ingress", "event_index"],
+        kind="stable",
+    ).reset_index(drop=True)
 
 
 def main():
-    body_jobs = [body_job for body_job in CELESTIAL_BODIES if body_job[0] != "moon"]
+    radii = {body.name: body.apparent_radius_deg for body in CELESTIAL_BODIES}
+    moon_radius_deg = radii.pop("moon")
 
-    body_queue = mp.JoinableQueue()
-    result_queue = mp.Queue()
+    jobs = [(name, radius, moon_radius_deg) for name, radius in radii.items()]
+    results = run_body_jobs(process_body, jobs)
+    events = build_event_table([row for rows in results for row in rows])
 
-    workers = []
-    for _ in range(WORKER_COUNT):
-        process = mp.Process(target=worker, args=(body_queue, result_queue))
-        process.start()
-        workers.append(process)
-
-    for body_job in body_jobs:
-        body_queue.put(body_job)
-
-    for _ in range(WORKER_COUNT):
-        body_queue.put(None)
-
-    body_queue.join()
-
-    all_rows = []
-    errors = []
-    for _ in range(len(body_jobs)):
-        message = result_queue.get()
-        if message[0] == "ok":
-            all_rows.extend(message[1])
-        else:
-            _, body, err = message
-            errors.append((body, err))
-
-    for process in workers:
-        process.join()
-
-    if errors:
-        for body, err in errors:
-            print(f"Failed {body.upper()}: {err}")
-        raise RuntimeError("One or more body jobs failed.")
-
-    output_columns = [
-        "body",
-        "event_index",
-        "external_ingress",
-        "internal_ingress",
-        "internal_egress",
-        "external_egress",
-        "external_occultation_time",
-        "internal_occultation_time",
-        "ingress_egress_center_angle_deg",
-    ]
-
-    events_df = pd.DataFrame(all_rows, columns=output_columns)
-    if not events_df.empty:
-        events_df = events_df.sort_values(
-            by=["body", "external_ingress", "event_index"],
-            kind="stable",
-        ).reset_index(drop=True)
-
-    events_df.to_csv(output_tsv_path, sep="\t", index=False)
+    events.to_csv(output_tsv_path, sep="\t", index=False)
     print(f"Wrote occultation event table to: {output_tsv_path}")
 
 
