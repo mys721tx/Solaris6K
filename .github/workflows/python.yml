@@ -1,0 +1,25 @@
+name: Python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # uv reads the Python version from .python-version.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Run the commit hooks
+        run: uvx pre-commit run --all-files --show-diff-on-failure
+      - name: Run tests
+        run: uv run --locked pytest
