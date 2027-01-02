@@ -1,0 +1,17 @@
+[project]
+name = "solaris6k"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "astropy==8.0.3",
+    "jupyterlab==4.7.0",
+    "matplotlib==3.11.2",
+    "numpy==2.6.0",
+    "pandas==3.1.2",
+    "pandas-stubs==3.1.2.261202",
+    "pydantic==2.14.4",
+    "scipy==1.18.1",
+    "scipy-stubs==1.18.1.3",
+    "skyfield==1.55",
+    "tables==3.12.0",
+]
